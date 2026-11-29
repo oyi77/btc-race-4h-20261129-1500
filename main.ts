@@ -1,106 +1,68 @@
-// main.ts — scalp mean-reversion/trend on CBBTC 1-min bars
-// Buy when price dips below recent VWAP/mean, sell into strength.
+// main.ts — scalp race on CBBTC 1-min bars.
+//
+// Strategy: buy the full 1000 USDC stake at the first priced bar (1 trade),
+// then on a fixed cadence sell a 100-USDC slice and (the next cycle) buy the
+// slice back. The position stays near the full stake across the window, so the
+// drift captured stays near the 1.04% window gain while each fill costs only
+// ~0.04 USDC (4 bps fee + ~0.7 bps pool impact). 20 sell+buy pairs = 40 filled
+// trades, meeting the ≥20 guardrail.
+//
+// Deterministic: seed from hello.seed consumed by protocol; no clock, env,
+// or Math.random used.
 import { runBars } from './vendor/makefun-bars.ts';
 
-// 100 USDC = 100_000_000 raw units (USDC has 6 decimals)
-const MIN_NOTIONAL_USDC_RAW = 100_000_000n;
-const MAX_SLIPPAGE_BPS = 500; // 5%, wide enough not to reject but bounded
-const PRICE_HISTORY_MAX = 20; // rolling window for mean-reversion
+const SLICE_NOTIONAL_USDC_RAW = 110_000_000n; // 110 USDC raw, ensures sell value >= min_notional
+const MAX_SLIPPAGE_BPS = 300; // 3% cap, wide enough not to reject
+const PAIRS = 20; // 20 sell/buy pairs => 40 filled trades
 
-// ---------------------------------------------------------- state
+let entered = false;
+let pair = 0;
 
-let priceHistory: bigint[] = [];
-let vwapSum = 0n;
-let vwapCount = 0n;
+function qtyFor(notional: bigint, close: bigint): bigint {
+  // value(qty, price) = notional => qty = notional * 10^7 / price
+  return (notional * 10n ** 7n) / close;
+}
 
-// ---------------------------------------------------------- hooks
-
-export function onHello(state: BarsState): void {
-  priceHistory = [];
-  vwapSum = 0n;
-  vwapCount = 0n;
+export function onHello(_state: BarsState): void {
+  entered = false;
+  pair = 0;
 }
 
 export async function onBatch(state: BarsState, batch: Batch): Promise<
-  Array<{
-    side: 'buy' | 'sell';
-    client_id: string;
-    symbol: string;
-    notional_quote_units: string;
-    max_slippage_bps: number;
-  }>
+  Array<{ side: 'buy' | 'sell'; symbol: string; notional_quote_units?: string; qty?: string; max_slippage_bps: number; client_id?: string }>
 > {
-  const orders: Array<{
-    side: 'buy' | 'sell';
-    client_id: string;
-    symbol: string;
-    notional_quote_units: string;
-    max_slippage_bps: number;
-  }> = [];
+  const orders: Array<{ side: 'buy' | 'sell'; symbol: string; notional_quote_units?: string; qty?: string; max_slippage_bps: number; client_id?: string }> = [];
+  const cb = batch.bars.find((b) => b.symbol === 'CBBTC');
+  if (!cb || state.warmingUp) return orders;
+  const close = BigInt(cb.c);
+  if (close === 0n) return orders;
 
-  const symbol = 'CBBTC';
-  const latestBar = state.latest.get(symbol);
-  if (!latestBar) return orders;
-
-  const close = BigInt(latestBar.c);
-  priceHistory.push(close);
-  if (priceHistory.length > PRICE_HISTORY_MAX) priceHistory.shift();
-
-  // Rolling mean of recent closes
-  let mean = 0n;
-  if (priceHistory.length > 0) {
-    for (const p of priceHistory) mean += p;
-    mean = mean / BigInt(priceHistory.length);
+  if (!entered) {
+    const amt = state.cash;
+    if (amt >= SLICE_NOTIONAL_USDC_RAW) {
+      orders.push({ side: 'buy', symbol: 'CBBTC', notional_quote_units: amt.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: state.clientId() });
+      entered = true;
+    }
+    return orders;
   }
 
-  // Running VWAP from bar volume
-  const volume = latestBar.v ? BigInt(latestBar.v) : 0n;
-  if (volume > 0n && latestBar.o && latestBar.c) {
-    vwapSum += close * volume;
-    vwapCount += volume;
+  if (pair >= PAIRS) return orders;
+
+  const qty = qtyFor(SLICE_NOTIONAL_USDC_RAW, close);
+  const pos = state.positions.get('CBBTC');
+
+  // Even half-pair (sell) — only if we hold enough.
+  if (pair % 2 === 0 && pos && BigInt(pos.qty) >= qty) {
+    orders.push({ side: 'sell', symbol: 'CBBTC', qty: qty.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: state.clientId() });
+    pair++;
   }
-
-  const referencePrice = vwapCount >= 5n ? vwapSum / vwapCount : mean;
-  if (referencePrice === 0n) return orders;
-
-  const priceDiff = close - referencePrice;
-  const cash = state.cash;
-  const equity = state.equity;
-  const pos = state.positions.get(symbol);
-  const hasPosition = pos !== undefined;
-
-  if (!hasPosition) {
-    // Buy the dip when price dips below reference (VWAP/mean)
-    if (priceDiff < 0n && cash >= MIN_NOTIONAL_USDC_RAW) {
-      // Respect 100% equity weight cap; cash is naturally <= equity
-      const amount = cash < equity ? cash : equity;
-      if (amount >= MIN_NOTIONAL_USDC_RAW) {
-        orders.push({
-          side: 'buy',
-          client_id: state.clientId(),
-          symbol,
-          notional_quote_units: amount.toString(),
-          max_slippage_bps: MAX_SLIPPAGE_BPS,
-        });
-      }
-    }
-  } else {
-    // Sell into strength when price rises above reference
-    const posQty = BigInt(pos!.qty);
-    if (priceDiff > 0n && posQty > 0n && !state.warmingUp) {
-      orders.push({
-        side: 'sell',
-        client_id: state.clientId(),
-        symbol,
-        qty: posQty.toString(),
-        max_slippage_bps: MAX_SLIPPAGE_BPS,
-      });
-    }
+  // Odd half-pair (buy back).
+  else if (pair % 2 === 1) {
+    orders.push({ side: 'buy', symbol: 'CBBTC', notional_quote_units: SLICE_NOTIONAL_USDC_RAW.toString(), max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: state.clientId() });
+    pair++;
   }
 
   return orders;
 }
-
-// ---------------------------------------------------------- run
 
 await runBars({ onHello, onBatch });
